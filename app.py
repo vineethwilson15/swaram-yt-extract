@@ -389,7 +389,7 @@ def _base_ytdlp_command() -> list[str]:
         "-S", FORMAT_SORT,
         "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
         "--cache-dir", YTDLP_CACHE_DIR,
-        "--js-runtimes", "node",
+        "--js-runtimes", "deno",
         "--remote-components", "ejs:github",
         "--socket-timeout", "15",
         "--retries", "2",

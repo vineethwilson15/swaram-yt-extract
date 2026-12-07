@@ -20,12 +20,13 @@ RUN git clone --single-branch --branch 2.0.1 --depth 1 \
 # ===== Stage 2: Final image =====
 FROM python:3.11-slim
 
-# Install ffmpeg + Node.js 22 (EJS solver) + supervisor (dual-process mgmt)
+# Install ffmpeg + Node.js 22 (bgutil server) + Deno (EJS solver) + supervisor
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      ffmpeg curl ca-certificates gnupg supervisor && \
+      ffmpeg curl ca-certificates gnupg supervisor unzip && \
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
     apt-get install -y --no-install-recommends nodejs && \
+    curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s v2.3.0 && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
