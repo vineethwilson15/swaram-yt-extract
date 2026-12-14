@@ -414,6 +414,7 @@ def _build_ytdlp_attempts(
     base_cmd: list[str],
     output_template: str | None = None,
 ) -> list[tuple[list[str], str]]:
+    """Keep watch-page session bootstrap enabled; use yt-dlp defaults without cookies."""
     supported_clients = {
         "tv", "web_embedded", "web_creator", "android_vr",
         "tv_downgraded", "mweb", "web_safari",
@@ -425,13 +426,15 @@ def _build_ytdlp_attempts(
     )
     attempts: list[tuple[list[str], str]] = []
 
-    def add_attempt(client_spec: str, label: str, cookies: bool = False):
-        command = base_cmd + [
-            "--extractor-args",
-            "youtube:"
-            f"player_client={client_spec};player_skip=webpage"
-            + (";skip=hls,dash,translated_subs" if SKIP_MANIFESTS else ""),
-        ]
+    def add_attempt(client_spec: str | None, label: str, cookies: bool = False):
+        command = base_cmd.copy()
+        extractor_args = []
+        if client_spec:
+            extractor_args.append(f"player_client={client_spec}")
+        if SKIP_MANIFESTS:
+            extractor_args.append("skip=hls,dash,translated_subs")
+        if extractor_args:
+            command.extend(["--extractor-args", "youtube:" + ";".join(extractor_args)])
         if cookies and YT_COOKIES_FILE and os.path.exists(YT_COOKIES_FILE):
             command.extend(["--cookies", YT_COOKIES_FILE])
         command.extend(["-o", output_template])
@@ -443,10 +446,7 @@ def _build_ytdlp_attempts(
         if primary_client != "web_creator":
             add_attempt("web_creator", "cookies (web_creator client)", cookies=True)
         add_attempt("mweb", "cookies + PO tokens (mweb client)", cookies=True)
-    add_attempt(
-        "tv,web_embedded,web_creator,android_vr,tv_downgraded,mweb",
-        "PO tokens (rotating clients)",
-    )
+    add_attempt(None, "PO tokens (default clients)")
     return attempts
 
 
