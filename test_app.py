@@ -56,6 +56,53 @@ class ExtractionFailureTests(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, status)
 
 
+class YtdlpAttemptsTests(unittest.TestCase):
+    video_url = "https://www.youtube.com/watch?v=27YN8AExBqc"
+
+    def build_attempts(self):
+        return service._build_ytdlp_attempts(
+            self.video_url, ["yt-dlp"], "audio.%(ext)s"
+        )
+
+    def test_guest_uses_default_clients_and_watch_page(self):
+        for skip_manifests in (False, True):
+            with self.subTest(skip_manifests=skip_manifests), patch.multiple(
+                service, YT_COOKIES_FILE=None, SKIP_MANIFESTS=skip_manifests
+            ):
+                attempts = self.build_attempts()
+                self.assertEqual(len(attempts), 1)
+                command, _ = attempts[0]
+                self.assertNotIn("--cookies", command)
+                self.assertNotIn("player_client=", " ".join(command))
+                self.assertNotIn("player_skip=", " ".join(command))
+                self.assertEqual(command[-3:], ["-o", "audio.%(ext)s", self.video_url])
+                self.assertEqual("--extractor-args" in command, skip_manifests)
+
+    def test_cookie_attempts_bootstrap_before_guest_fallback(self):
+        with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
+            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT="web_creator"
+        ):
+            attempts = self.build_attempts()
+            self.assertEqual(len(attempts), 3)
+            for (command, _), client in zip(attempts[:2], ("web_creator", "mweb")):
+                self.assertIn(f"player_client={client}", " ".join(command))
+                self.assertEqual(command[command.index("--cookies") + 1], cookies.name)
+            self.assertNotIn("--cookies", attempts[-1][0])
+            self.assertNotIn("player_client=", " ".join(attempts[-1][0]))
+            for command, _ in attempts:
+                self.assertNotIn("player_skip=", " ".join(command))
+
+    def test_custom_primary_preserves_creator_fallback(self):
+        with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
+            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT="tv"
+        ):
+            commands = [" ".join(command) for command, _ in self.build_attempts()]
+            self.assertEqual(len(commands), 4)
+            for command, client in zip(commands, ("tv", "web_creator", "mweb")):
+                self.assertIn(f"player_client={client}", command)
+            self.assertNotIn("--cookies", commands[-1])
+
+
 class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_response_from_all_attempts_is_upstream_failure(self):
         proc = Mock(returncode=1)
