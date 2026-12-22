@@ -80,27 +80,35 @@ class YtdlpAttemptsTests(unittest.TestCase):
 
     def test_cookie_attempts_bootstrap_before_guest_fallback(self):
         with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
-            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT="web_creator"
+            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT=""
         ):
             attempts = self.build_attempts()
-            self.assertEqual(len(attempts), 3)
-            for (command, _), client in zip(attempts[:2], ("web_creator", "mweb")):
-                self.assertIn(f"player_client={client}", " ".join(command))
-                self.assertEqual(command[command.index("--cookies") + 1], cookies.name)
+            self.assertEqual(len(attempts), 2)
+            command, _ = attempts[0]
+            self.assertEqual(command[command.index("--cookies") + 1], cookies.name)
             self.assertNotIn("--cookies", attempts[-1][0])
-            self.assertNotIn("player_client=", " ".join(attempts[-1][0]))
             for command, _ in attempts:
+                self.assertNotIn("player_client=", " ".join(command))
                 self.assertNotIn("player_skip=", " ".join(command))
 
-    def test_custom_primary_preserves_creator_fallback(self):
+    def test_custom_primary_applies_only_to_cookie_attempt(self):
         with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
             service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT="tv"
         ):
             commands = [" ".join(command) for command, _ in self.build_attempts()]
-            self.assertEqual(len(commands), 4)
-            for command, client in zip(commands, ("tv", "web_creator", "mweb")):
-                self.assertIn(f"player_client={client}", command)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("player_client=tv", commands[0])
+            self.assertNotIn("player_client=", commands[1])
             self.assertNotIn("--cookies", commands[-1])
+
+    def test_invalid_primary_uses_defaults_with_warning(self):
+        with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
+            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT="invalid"
+        ), self.assertLogs(service.logger, level="WARNING") as logs:
+            commands = [" ".join(command) for command, _ in self.build_attempts()]
+
+        self.assertIn("Unsupported YT_PRIMARY_CLIENT", logs.output[0])
+        self.assertTrue(all("player_client=" not in command for command in commands))
 
 
 class YoutubeDiagnosticTests(unittest.IsolatedAsyncioTestCase):
@@ -127,6 +135,49 @@ class YoutubeDiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
 
 class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_stops_before_guest_retry(self):
+        proc = Mock(returncode=1)
+        proc.communicate = AsyncMock(return_value=(b"", b"ERROR: HTTP Error 429"))
+        start = AsyncMock(return_value=proc)
+        attempts = [(["yt-dlp"], "cookies"), (["yt-dlp"], "guest")]
+        with patch.object(
+            service, "_build_ytdlp_attempts", return_value=attempts
+        ), patch.object(asyncio, "create_subprocess_exec", start):
+            with self.assertRaises(service.HTTPException) as caught:
+                await service._download_with_ytdlp_process("abcdefghijk")
+
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(start.await_count, 1)
+
+    async def test_cookie_failure_falls_back_to_successful_guest_download(self):
+        commands = []
+
+        async def run_ytdlp(*command, **kwargs):
+            commands.append(command)
+            if "--cookies" in command:
+                proc = Mock(returncode=1)
+                proc.communicate = AsyncMock(return_value=(b"", b"ERROR: Login failed"))
+            else:
+                output = command[command.index("-o") + 1].replace("%(ext)s", "m4a")
+                with open(output, "wb") as audio_file:
+                    audio_file.write(b"a" * service.MIN_AUDIO_BYTES)
+                proc = Mock(returncode=0)
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            return proc
+
+        with tempfile.NamedTemporaryFile() as cookies, patch.multiple(
+            service, YT_COOKIES_FILE=cookies.name, PRIMARY_PLAYER_CLIENT=""
+        ), patch.object(asyncio, "create_subprocess_exec", side_effect=run_ytdlp):
+            path = await service._download_with_ytdlp_process("abcdefghijk")
+
+        try:
+            self.assertEqual(os.path.getsize(path), service.MIN_AUDIO_BYTES)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("--cookies", commands[0])
+            self.assertNotIn("--cookies", commands[1])
+        finally:
+            os.unlink(path)
+
     async def test_unavailable_response_from_all_attempts_is_upstream_failure(self):
         proc = Mock(returncode=1)
         proc.communicate = AsyncMock(return_value=(
