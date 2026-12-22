@@ -37,7 +37,7 @@ MAX_AUDIO_BITRATE = 96                   # Compact audio that remains suitable f
 MAX_CONCURRENT_EXTRACTIONS = max(1, int(os.getenv("MAX_CONCURRENT_EXTRACTIONS", "1")))
 CONCURRENT_FRAGMENTS = max(1, int(os.getenv("YT_CONCURRENT_FRAGMENTS", "2")))
 FORMAT_SORT = os.getenv("YT_FORMAT_SORT", "+size,+br,proto:https:m3u8_native:m3u8")
-PRIMARY_PLAYER_CLIENT = os.getenv("YT_PRIMARY_CLIENT", "web_creator").strip()
+PRIMARY_PLAYER_CLIENT = os.getenv("YT_PRIMARY_CLIENT", "").strip()
 SKIP_MANIFESTS = os.getenv("YT_SKIP_MANIFESTS", "1").strip().lower() not in {"0", "false", "no"}
 CHECK_FORMATS = os.getenv("YT_CHECK_FORMATS", "1").strip().lower() in {"1", "true", "yes"}
 EXTRACTOR_RETRIES = max(1, int(os.getenv("YT_EXTRACTOR_RETRIES", "1")))
@@ -172,8 +172,10 @@ async def health():
         "po_token_server": "ok" if BGUTIL_READY else "unreachable",
         "cookies_loaded": YT_COOKIES_FILE is not None,
     }
-    if not BGUTIL_READY:
+    if not BGUTIL_READY and YT_COOKIES_FILE is None:
         return JSONResponse(payload | {"status": "degraded"}, status_code=503)
+    if not BGUTIL_READY:
+        payload["status"] = "degraded"
     return payload
 
 
@@ -414,39 +416,38 @@ def _build_ytdlp_attempts(
     base_cmd: list[str],
     output_template: str | None = None,
 ) -> list[tuple[list[str], str]]:
+    """Try authenticated default clients before a guest fallback."""
     supported_clients = {
         "tv", "web_embedded", "web_creator", "android_vr",
         "tv_downgraded", "mweb", "web_safari",
     }
-    primary_client = (
-        PRIMARY_PLAYER_CLIENT
-        if PRIMARY_PLAYER_CLIENT in supported_clients
-        else "web_creator"
-    )
+    primary_client = PRIMARY_PLAYER_CLIENT or None
+    if primary_client and primary_client not in supported_clients:
+        logger.warning(
+            "Unsupported YT_PRIMARY_CLIENT %r; using yt-dlp defaults",
+            primary_client,
+        )
+        primary_client = None
     attempts: list[tuple[list[str], str]] = []
 
-    def add_attempt(client_spec: str, label: str, cookies: bool = False):
-        command = base_cmd + [
-            "--extractor-args",
-            "youtube:"
-            f"player_client={client_spec};player_skip=webpage"
-            + (";skip=hls,dash,translated_subs" if SKIP_MANIFESTS else ""),
-        ]
-        if cookies and YT_COOKIES_FILE and os.path.exists(YT_COOKIES_FILE):
-            command.extend(["--cookies", YT_COOKIES_FILE])
+    def add_attempt(cookie_file: str | None, label: str):
+        command = base_cmd.copy()
+        extractor_args = []
+        if cookie_file and primary_client:
+            extractor_args.append(f"player_client={primary_client}")
+        if SKIP_MANIFESTS:
+            extractor_args.append("skip=hls,dash,translated_subs")
+        if extractor_args:
+            command.extend(["--extractor-args", "youtube:" + ";".join(extractor_args)])
+        if cookie_file:
+            command.extend(["--cookies", cookie_file])
         command.extend(["-o", output_template])
         command.append(video_url)
         attempts.append((command, label))
 
-    if YT_COOKIES_FILE and os.path.exists(YT_COOKIES_FILE):
-        add_attempt(primary_client, f"cookies ({primary_client} client)", cookies=True)
-        if primary_client != "web_creator":
-            add_attempt("web_creator", "cookies (web_creator client)", cookies=True)
-        add_attempt("mweb", "cookies + PO tokens (mweb client)", cookies=True)
-    add_attempt(
-        "tv,web_embedded,web_creator,android_vr,tv_downgraded,mweb",
-        "PO tokens (rotating clients)",
-    )
+    if YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE):
+        add_attempt(YT_COOKIES_FILE, "cookies")
+    add_attempt(None, "guest")
     return attempts
 
 
