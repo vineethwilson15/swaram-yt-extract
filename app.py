@@ -80,6 +80,7 @@ _active_files: set[str] = set()
 _extraction_slots = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
 _inflight_downloads: dict[str, asyncio.Task[str]] = {}
 _inflight_waiters: dict[str, int] = {}
+_inflight_observed: dict[str, bool] = {}
 
 
 @app.on_event("startup")
@@ -244,6 +245,7 @@ async def _download_with_ytdlp(video_id: str) -> str:
         task = asyncio.create_task(_download_with_ytdlp_limited(video_id))
         _inflight_downloads[video_id] = task
         _inflight_waiters[video_id] = 0
+        _inflight_observed[video_id] = False
         task.add_done_callback(
             lambda completed: _finish_inflight_download(video_id, completed)
         )
@@ -252,7 +254,14 @@ async def _download_with_ytdlp(video_id: str) -> str:
 
     _inflight_waiters[video_id] += 1
     try:
-        source_path = await asyncio.shield(task)
+        try:
+            source_path = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _inflight_observed[video_id] = True
+            raise
+        _inflight_observed[video_id] = True
         return _copy_for_response(source_path)
     finally:
         _inflight_waiters[video_id] -= 1
@@ -271,12 +280,16 @@ def _finish_inflight_download(video_id: str, task: asyncio.Task[str]):
 
     _inflight_downloads.pop(video_id, None)
     _inflight_waiters.pop(video_id, None)
+    observed = _inflight_observed.pop(video_id, False)
     if task.cancelled():
         return
     try:
         source_path = task.result()
     except Exception:
-        logger.exception(f"[yt-dlp] Abandoned extraction failed for {video_id}")
+        if not observed:
+            logger.exception(
+                f"[yt-dlp] Extraction failed after all waiters left for {video_id}"
+            )
     else:
         _safe_unlink(source_path)
 

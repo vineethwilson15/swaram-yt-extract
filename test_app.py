@@ -71,6 +71,23 @@ class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class InflightDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_handled_download_failure_is_not_logged_as_abandoned(self):
+        video_id = "abcdefghijk"
+
+        async def failed_download(_video_id):
+            raise service.HTTPException(404, "Video not found or unavailable")
+
+        with patch.object(
+            service, "_download_with_ytdlp_limited", failed_download
+        ), patch.object(service.logger, "exception") as log_exception:
+            with self.assertRaises(service.HTTPException):
+                await service._download_with_ytdlp(video_id)
+
+        log_exception.assert_not_called()
+        self.assertNotIn(video_id, service._inflight_downloads)
+        self.assertNotIn(video_id, service._inflight_waiters)
+        self.assertNotIn(video_id, service._inflight_observed)
+
     async def test_cancelled_last_waiter_cleans_up_completed_download(self):
         video_id = "abcdefghijk"
         release_download = asyncio.Event()
@@ -99,6 +116,7 @@ class InflightDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(source_path))
         self.assertNotIn(video_id, service._inflight_downloads)
         self.assertNotIn(video_id, service._inflight_waiters)
+        self.assertNotIn(video_id, service._inflight_observed)
 
 
 if __name__ == "__main__":
