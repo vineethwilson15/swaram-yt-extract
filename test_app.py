@@ -103,6 +103,29 @@ class YtdlpAttemptsTests(unittest.TestCase):
             self.assertNotIn("--cookies", commands[-1])
 
 
+class YoutubeDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_diagnostics_report_comparison_without_secrets(self):
+        requested = Mock(returncode=1)
+        requested.communicate = AsyncMock(return_value=(
+            b"", b"ERROR: This content isn't available. private-log-content"
+        ))
+        reference = Mock(returncode=0)
+        reference.communicate = AsyncMock(return_value=(b"public\n", b""))
+        start = AsyncMock(side_effect=[requested, reference])
+        with patch.dict(os.environ, {"API_KEY": "secret", "YT_COOKIES_B64": "secret"}), \
+                patch.object(asyncio, "create_subprocess_exec", start), \
+                self.assertLogs(service.logger, level="INFO") as logs:
+            await service._diagnose_youtube_access("8NtNnAL244I")
+
+        self.assertIn("requested video: metadata failed; reason=unavailable", logs.output[0])
+        self.assertIn("reference video: metadata accessible; availability=public", logs.output[1])
+        self.assertNotIn("private-log-content", " ".join(logs.output))
+        for call in start.call_args_list:
+            self.assertNotIn("--cookies", call.args)
+            self.assertNotIn("API_KEY", call.kwargs["env"])
+            self.assertNotIn("YT_COOKIES_B64", call.kwargs["env"])
+
+
 class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_response_from_all_attempts_is_upstream_failure(self):
         proc = Mock(returncode=1)

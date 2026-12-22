@@ -81,6 +81,7 @@ _extraction_slots = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
 _inflight_downloads: dict[str, asyncio.Task[str]] = {}
 _inflight_waiters: dict[str, int] = {}
 _inflight_observed: dict[str, bool] = {}
+_diagnostic_task: asyncio.Task | None = None
 
 
 @app.on_event("startup")
@@ -142,6 +143,86 @@ def _check_bgutil_server():
             return
         time.sleep(0.5)
     logger.error(f"bgutil PO token server is unreachable on {BGUTIL_SERVER_URL}")
+
+
+@app.on_event("startup")
+async def _start_youtube_diagnostics():
+    """Run guest metadata probes only when YT_DIAGNOSTIC_VIDEO_ID is configured."""
+    global _diagnostic_task
+    video_id = os.getenv("YT_DIAGNOSTIC_VIDEO_ID", "").strip()
+    if not video_id:
+        return
+    if not YT_VIDEO_ID_RE.fullmatch(video_id):
+        logger.error("YT_DIAGNOSTIC_VIDEO_ID must be an 11-character YouTube video ID")
+        return
+    _diagnostic_task = asyncio.create_task(_diagnose_youtube_access(video_id))
+
+
+@app.on_event("shutdown")
+async def _stop_youtube_diagnostics():
+    if _diagnostic_task and not _diagnostic_task.done():
+        _diagnostic_task.cancel()
+        try:
+            await _diagnostic_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _diagnose_youtube_access(video_id: str):
+    """Compare guest metadata access without logging raw yt-dlp output."""
+    environment = _ytdlp_environment()
+    environment.pop("API_KEY", None)
+    environment.pop("YT_COOKIES_B64", None)
+    for label, probe_id in (("requested", video_id), ("reference", "dQw4w9WgXcQ")):
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "yt-dlp", "--ignore-config", "--no-cache-dir", "--skip-download",
+                "--no-playlist", "--no-warnings", "--socket-timeout", "10",
+                "--retries", "0", "--extractor-retries", "0",
+                "--js-runtimes", "node", "--remote-components", "ejs:github",
+                "--print", "%(availability)s",
+                f"https://www.youtube.com/watch?v={probe_id}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=environment,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+            if proc.returncode == 0:
+                availability = stdout.decode(errors="replace").strip()
+                if availability not in {
+                    "public", "unlisted", "private", "needs_auth",
+                    "subscriber_only", "premium_only", "unknown", "NA",
+                }:
+                    availability = "unknown"
+                logger.info(
+                    "[youtube-diagnostic] %s video: metadata accessible; availability=%s",
+                    label, availability,
+                )
+            else:
+                error = stderr.decode(errors="replace").casefold().replace("’", "'")
+                if "isn't available" in error or "video unavailable" in error:
+                    reason = "unavailable"
+                elif "sign in" in error or "not a bot" in error:
+                    reason = "authentication required"
+                elif "429" in error or "too many requests" in error:
+                    reason = "rate limited"
+                elif "403" in error or "forbidden" in error:
+                    reason = "HTTP 403"
+                else:
+                    reason = "other yt-dlp error"
+                logger.warning(
+                    "[youtube-diagnostic] %s video: metadata failed; reason=%s; exit=%s",
+                    label, reason, proc.returncode,
+                )
+        except asyncio.TimeoutError:
+            await _terminate_ytdlp_process(proc)
+            logger.warning("[youtube-diagnostic] %s video: metadata timed out", label)
+        except asyncio.CancelledError:
+            await _terminate_ytdlp_process(proc)
+            raise
+        except OSError:
+            logger.exception("[youtube-diagnostic] %s video: failed to start yt-dlp", label)
 
 
 # ---------------------------------------------------------------------------
