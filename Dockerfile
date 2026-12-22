@@ -43,7 +43,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 COPY start.sh .
 COPY supervisord.conf .
-RUN chmod +x start.sh
+RUN sed -i 's/\r$//' start.sh supervisord.conf && chmod +x start.sh
 
 # Render/Railway use PORT env var; default to 8000
 ENV PORT=8000
