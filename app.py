@@ -37,7 +37,7 @@ MAX_AUDIO_BITRATE = 96                   # Compact audio that remains suitable f
 MAX_CONCURRENT_EXTRACTIONS = max(1, int(os.getenv("MAX_CONCURRENT_EXTRACTIONS", "1")))
 CONCURRENT_FRAGMENTS = max(1, int(os.getenv("YT_CONCURRENT_FRAGMENTS", "2")))
 FORMAT_SORT = os.getenv("YT_FORMAT_SORT", "+size,+br,proto:https:m3u8_native:m3u8")
-PRIMARY_PLAYER_CLIENT = os.getenv("YT_PRIMARY_CLIENT", "").strip()
+PRIMARY_PLAYER_CLIENT = os.getenv("YT_PRIMARY_CLIENT", "web_creator").strip()
 SKIP_MANIFESTS = os.getenv("YT_SKIP_MANIFESTS", "1").strip().lower() not in {"0", "false", "no"}
 CHECK_FORMATS = os.getenv("YT_CHECK_FORMATS", "1").strip().lower() in {"1", "true", "yes"}
 EXTRACTOR_RETRIES = max(1, int(os.getenv("YT_EXTRACTOR_RETRIES", "1")))
@@ -80,8 +80,6 @@ _active_files: set[str] = set()
 _extraction_slots = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
 _inflight_downloads: dict[str, asyncio.Task[str]] = {}
 _inflight_waiters: dict[str, int] = {}
-_inflight_observed: dict[str, bool] = {}
-_diagnostic_task: asyncio.Task | None = None
 
 
 @app.on_event("startup")
@@ -111,13 +109,13 @@ BGUTIL_READY = False
 
 def _bgutil_is_reachable() -> bool:
     try:
-        req = urllib.request.Request(f"{BGUTIL_SERVER_URL}/ping", method="GET")
-        with urllib.request.urlopen(req, timeout=1) as response:
-            return response.status == 200
+        req = urllib.request.Request(BGUTIL_SERVER_URL, method="GET")
+        urllib.request.urlopen(req, timeout=1)
     except urllib.error.HTTPError:
-        return False
+        return True
     except Exception:
         return False
+    return True
 
 
 async def _wait_for_bgutil(timeout: float = 15.0) -> bool:
@@ -145,86 +143,6 @@ def _check_bgutil_server():
     logger.error(f"bgutil PO token server is unreachable on {BGUTIL_SERVER_URL}")
 
 
-@app.on_event("startup")
-async def _start_youtube_diagnostics():
-    """Run guest metadata probes only when YT_DIAGNOSTIC_VIDEO_ID is configured."""
-    global _diagnostic_task
-    video_id = os.getenv("YT_DIAGNOSTIC_VIDEO_ID", "").strip()
-    if not video_id:
-        return
-    if not YT_VIDEO_ID_RE.fullmatch(video_id):
-        logger.error("YT_DIAGNOSTIC_VIDEO_ID must be an 11-character YouTube video ID")
-        return
-    _diagnostic_task = asyncio.create_task(_diagnose_youtube_access(video_id))
-
-
-@app.on_event("shutdown")
-async def _stop_youtube_diagnostics():
-    if _diagnostic_task and not _diagnostic_task.done():
-        _diagnostic_task.cancel()
-        try:
-            await _diagnostic_task
-        except asyncio.CancelledError:
-            pass
-
-
-async def _diagnose_youtube_access(video_id: str):
-    """Compare guest metadata access without logging raw yt-dlp output."""
-    environment = _ytdlp_environment()
-    environment.pop("API_KEY", None)
-    environment.pop("YT_COOKIES_B64", None)
-    for label, probe_id in (("requested", video_id), ("reference", "dQw4w9WgXcQ")):
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "yt-dlp", "--ignore-config", "--no-cache-dir", "--skip-download",
-                "--no-playlist", "--no-warnings", "--socket-timeout", "10",
-                "--retries", "0", "--extractor-retries", "0",
-                "--js-runtimes", "node", "--remote-components", "ejs:github",
-                "--print", "%(availability)s",
-                f"https://www.youtube.com/watch?v={probe_id}",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=environment,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
-            if proc.returncode == 0:
-                availability = stdout.decode(errors="replace").strip()
-                if availability not in {
-                    "public", "unlisted", "private", "needs_auth",
-                    "subscriber_only", "premium_only", "unknown", "NA",
-                }:
-                    availability = "unknown"
-                logger.info(
-                    "[youtube-diagnostic] %s video: metadata accessible; availability=%s",
-                    label, availability,
-                )
-            else:
-                error = stderr.decode(errors="replace").casefold().replace("’", "'")
-                if "isn't available" in error or "video unavailable" in error:
-                    reason = "unavailable"
-                elif "sign in" in error or "not a bot" in error:
-                    reason = "authentication required"
-                elif "429" in error or "too many requests" in error:
-                    reason = "rate limited"
-                elif "403" in error or "forbidden" in error:
-                    reason = "HTTP 403"
-                else:
-                    reason = "other yt-dlp error"
-                logger.warning(
-                    "[youtube-diagnostic] %s video: metadata failed; reason=%s; exit=%s",
-                    label, reason, proc.returncode,
-                )
-        except asyncio.TimeoutError:
-            await _terminate_ytdlp_process(proc)
-            logger.warning("[youtube-diagnostic] %s video: metadata timed out", label)
-        except asyncio.CancelledError:
-            await _terminate_ytdlp_process(proc)
-            raise
-        except OSError:
-            logger.exception("[youtube-diagnostic] %s video: failed to start yt-dlp", label)
-
-
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
@@ -247,17 +165,15 @@ async def root():
 @app.head("/health")
 async def health():
     global BGUTIL_READY
-    BGUTIL_READY = await asyncio.to_thread(_bgutil_is_reachable)
-    cookies_available = bool(YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE))
-    service_ready = BGUTIL_READY or cookies_available
+    BGUTIL_READY = _bgutil_is_reachable()
     payload = {
-        "status": "ok" if BGUTIL_READY else "degraded",
+        "status": "ok",
         "version": VERSION,
         "po_token_server": "ok" if BGUTIL_READY else "unreachable",
-        "cookies_loaded": cookies_available,
+        "cookies_loaded": YT_COOKIES_FILE is not None,
     }
-    if not service_ready:
-        return JSONResponse(payload, status_code=503)
+    if not BGUTIL_READY:
+        return JSONResponse(payload | {"status": "degraded"}, status_code=503)
     return payload
 
 
@@ -280,8 +196,7 @@ async def extract_audio(video_id: str):
     # Validate video ID (SSRF protection — only IDs, never URLs)
     if not video_id or not YT_VIDEO_ID_RE.match(video_id):
         raise HTTPException(400, "Invalid video_id — must be 11 alphanumeric chars")
-    cookies_available = bool(YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE))
-    if not cookies_available and not await _wait_for_bgutil():
+    if not YT_COOKIES_FILE and not await _wait_for_bgutil():
         raise HTTPException(503, "PO token server is not ready")
 
     tmp_path = None
@@ -326,53 +241,20 @@ async def _download_with_ytdlp(video_id: str) -> str:
         task = asyncio.create_task(_download_with_ytdlp_limited(video_id))
         _inflight_downloads[video_id] = task
         _inflight_waiters[video_id] = 0
-        _inflight_observed[video_id] = False
-        task.add_done_callback(
-            lambda completed: _finish_inflight_download(video_id, completed)
-        )
     else:
         logger.info(f"[yt-dlp] Joining in-flight extraction for {video_id}")
 
     _inflight_waiters[video_id] += 1
     try:
-        try:
-            source_path = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _inflight_observed[video_id] = True
-            raise
-        _inflight_observed[video_id] = True
+        source_path = await asyncio.shield(task)
         return _copy_for_response(source_path)
     finally:
         _inflight_waiters[video_id] -= 1
         if _inflight_waiters[video_id] == 0:
-            _finish_inflight_download(video_id, task)
-
-
-def _finish_inflight_download(video_id: str, task: asyncio.Task[str]):
-    """Release completed downloads once no request still needs their source file."""
-    if (
-        _inflight_downloads.get(video_id) is not task
-        or _inflight_waiters.get(video_id, 0) != 0
-        or not task.done()
-    ):
-        return
-
-    _inflight_downloads.pop(video_id, None)
-    _inflight_waiters.pop(video_id, None)
-    observed = _inflight_observed.pop(video_id, False)
-    if task.cancelled():
-        return
-    try:
-        source_path = task.result()
-    except Exception:
-        if not observed:
-            logger.exception(
-                f"[yt-dlp] Extraction failed after all waiters left for {video_id}"
-            )
-    else:
-        _safe_unlink(source_path)
+            _inflight_downloads.pop(video_id, None)
+            _inflight_waiters.pop(video_id, None)
+            if task.done() and not task.cancelled() and task.exception() is None:
+                _safe_unlink(task.result())
 
 
 async def _download_with_ytdlp_limited(video_id: str) -> str:
@@ -394,7 +276,6 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
     output_handle.close()
     _safe_unlink(output_base)
     output_template = f"{output_base}.%(ext)s"
-    proc = None
 
     try:
         logger.info(f"[yt-dlp] Extracting audio for {video_id}...")
@@ -404,6 +285,7 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
         video_url = f"https://www.youtube.com/watch?v={video_id}"
         attempts = _build_ytdlp_attempts(video_url, base_cmd, output_template)
 
+        proc = None
         full_err = ""
         for attempt_index, (cmd, auth_mode) in enumerate(attempts):
             attempt_started = time.perf_counter()
@@ -447,7 +329,19 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
                 next_auth_mode = attempts[attempt_index + 1][1]
                 logger.info(f"[yt-dlp] Retrying with {next_auth_mode}")
         else:
-            _raise_for_ytdlp_failure(full_err, proc.returncode, err_msg)
+            if "HTTP Error 403" in full_err or "403: Forbidden" in full_err:
+                raise HTTPException(
+                    503,
+                    "YouTube rejected this request (HTTP 403). Refresh YT_COOKIES_B64 if the cookies are expired; otherwise this hosting IP may be blocked. Retrying from the same host may continue to fail.",
+                )
+            if "Sign in to confirm" in full_err or "confirm you're not a bot" in full_err.lower():
+                raise HTTPException(503, "YouTube requires login — try again later")
+            if "Video unavailable" in full_err:
+                raise HTTPException(404, "Video not found or unavailable")
+            if "Private video" in full_err:
+                raise HTTPException(403, "This video is private")
+
+            raise ValueError(f"yt-dlp exit {proc.returncode}: {err_msg[:500]}")
 
         elapsed = time.perf_counter() - t0
 
@@ -468,71 +362,21 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
 
     except asyncio.TimeoutError:
         logger.warning(f"[yt-dlp] Timed out after {DOWNLOAD_TIMEOUT}s")
-        await _terminate_ytdlp_process(proc)
+        try:
+            proc.kill()
+        except Exception:
+            pass
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise HTTPException(504, "Download timed out — video may be too long")
-    except asyncio.CancelledError:
-        await _terminate_ytdlp_process(proc)
-        for output_file in glob.glob(f"{output_base}.*"):
-            _safe_unlink(output_file)
-        raise
     except (HTTPException, ValueError):
-        await _terminate_ytdlp_process(proc)
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise
     except Exception as e:
-        await _terminate_ytdlp_process(proc)
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise ValueError(f"Unexpected error: {e}")
-
-
-async def _terminate_ytdlp_process(proc):
-    if proc is None:
-        return
-    if proc.returncode is not None:
-        return
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
-    await proc.communicate()
-
-
-def _raise_for_ytdlp_failure(full_err: str, returncode: int, err_msg: str):
-    if "HTTP Error 429" in full_err or "Too Many Requests" in full_err:
-        raise HTTPException(
-            503,
-            "YouTube is temporarily rate-limiting this service; retry later",
-        )
-    if "HTTP Error 403" in full_err or "403: Forbidden" in full_err:
-        raise HTTPException(
-            503,
-            "YouTube rejected this request (HTTP 403). Refresh YT_COOKIES_B64 if the cookies are expired; otherwise this hosting IP may be blocked. Retrying from the same host may continue to fail.",
-        )
-    if "Sign in to confirm" in full_err or "confirm you're not a bot" in full_err.lower():
-        raise HTTPException(503, "YouTube requires login — try again later")
-    normalized_error = full_err.casefold().replace("’", "'")
-    if "private video" in normalized_error:
-        raise HTTPException(403, "This video is private")
-    if (
-        "video has been removed" in normalized_error
-        or "this video does not exist" in normalized_error
-    ):
-        raise HTTPException(404, "Video not found or removed")
-    if (
-        "video unavailable" in normalized_error
-        or "isn't available" in normalized_error
-        or "is not available" in normalized_error
-    ):
-        raise HTTPException(
-            502,
-            "YouTube reported this video unavailable from this server; "
-            "it may be restricted or inaccessible from the server's location",
-        )
-    raise ValueError(f"yt-dlp exit {returncode}: {err_msg[:500]}")
 
 
 def _base_ytdlp_command() -> list[str]:
@@ -568,40 +412,41 @@ def _ytdlp_environment() -> dict[str, str]:
 def _build_ytdlp_attempts(
     video_url: str,
     base_cmd: list[str],
-    output_template: str,
+    output_template: str | None = None,
 ) -> list[tuple[list[str], str]]:
-    """Use yt-dlp's default clients, first with cookies and then without."""
     supported_clients = {
         "tv", "web_embedded", "web_creator", "android_vr",
         "tv_downgraded", "mweb", "web_safari",
     }
-    primary_client = PRIMARY_PLAYER_CLIENT or None
-    if primary_client and primary_client not in supported_clients:
-        logger.warning(
-            "Unsupported YT_PRIMARY_CLIENT %r; using yt-dlp defaults",
-            primary_client,
-        )
-        primary_client = None
+    primary_client = (
+        PRIMARY_PLAYER_CLIENT
+        if PRIMARY_PLAYER_CLIENT in supported_clients
+        else "web_creator"
+    )
     attempts: list[tuple[list[str], str]] = []
 
-    def add_attempt(cookie_file: str | None):
-        command = base_cmd.copy()
-        extractor_args = []
-        if cookie_file and primary_client:
-            extractor_args.append(f"player_client={primary_client}")
-        if SKIP_MANIFESTS:
-            extractor_args.append("skip=hls,dash,translated_subs")
-        if extractor_args:
-            command.extend(["--extractor-args", "youtube:" + ";".join(extractor_args)])
-        if cookie_file:
-            command.extend(["--cookies", cookie_file])
+    def add_attempt(client_spec: str, label: str, cookies: bool = False):
+        command = base_cmd + [
+            "--extractor-args",
+            "youtube:"
+            f"player_client={client_spec};player_skip=webpage"
+            + (";skip=hls,dash,translated_subs" if SKIP_MANIFESTS else ""),
+        ]
+        if cookies and YT_COOKIES_FILE and os.path.exists(YT_COOKIES_FILE):
+            command.extend(["--cookies", YT_COOKIES_FILE])
         command.extend(["-o", output_template])
         command.append(video_url)
-        attempts.append((command, "cookies" if cookie_file else "guest"))
+        attempts.append((command, label))
 
-    if YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE):
-        add_attempt(YT_COOKIES_FILE)
-    add_attempt(None)
+    if YT_COOKIES_FILE and os.path.exists(YT_COOKIES_FILE):
+        add_attempt(primary_client, f"cookies ({primary_client} client)", cookies=True)
+        if primary_client != "web_creator":
+            add_attempt("web_creator", "cookies (web_creator client)", cookies=True)
+        add_attempt("mweb", "cookies + PO tokens (mweb client)", cookies=True)
+    add_attempt(
+        "tv,web_embedded,web_creator,android_vr,tv_downgraded,mweb",
+        "PO tokens (rotating clients)",
+    )
     return attempts
 
 
