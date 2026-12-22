@@ -1,0 +1,105 @@
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+os.environ.setdefault("API_KEY", "test-api-key")
+
+import app as service
+
+
+class HealthCheckTests(unittest.TestCase):
+    def test_cookie_fallback_is_healthy_when_po_token_server_is_unreachable(self):
+        with patch.object(service, "_bgutil_is_reachable", return_value=False), patch.object(
+            service, "YT_COOKIES_FILE", "configured-cookies.txt"
+        ), patch.object(service.os.path, "isfile", return_value=True):
+            response = asyncio.run(service.health())
+
+        self.assertIsInstance(response, dict)
+        payload = response
+        self.assertEqual(payload["status"], "degraded")
+        self.assertEqual(payload["po_token_server"], "unreachable")
+        self.assertTrue(payload["cookies_loaded"])
+
+    def test_health_is_unavailable_without_either_auth_method(self):
+        with patch.object(service, "_bgutil_is_reachable", return_value=False), patch.object(
+            service, "YT_COOKIES_FILE", None
+        ):
+            response = asyncio.run(service.health())
+
+        self.assertEqual(response.status_code, 503)
+
+
+class ExtractionFailureTests(unittest.TestCase):
+    def test_unavailable_youtube_content_maps_to_not_found(self):
+        for error in (
+            "ERROR: This content isn’t available.",
+            "ERROR: This content isn't available.",
+        ):
+            with self.subTest(error=error), self.assertRaises(service.HTTPException) as caught:
+                service._raise_for_ytdlp_failure(error, 1, error)
+
+            self.assertEqual(caught.exception.status_code, 404)
+
+
+class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terminate_kills_and_reaps_running_process(self):
+        proc = Mock(returncode=None)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+
+        await service._terminate_ytdlp_process(proc)
+
+        proc.kill.assert_called_once_with()
+        proc.communicate.assert_awaited_once_with()
+
+    async def test_timeout_terminates_and_reaps_subprocess(self):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.communicate(), timeout=0.05)
+
+        await service._terminate_ytdlp_process(proc)
+
+        self.assertIsNotNone(proc.returncode)
+
+
+class InflightDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_last_waiter_cleans_up_completed_download(self):
+        video_id = "abcdefghijk"
+        release_download = asyncio.Event()
+        source = tempfile.NamedTemporaryFile(delete=False)
+        source_path = source.name
+        source.close()
+
+        async def controlled_download(_video_id):
+            await release_download.wait()
+            return source_path
+
+        with patch.object(service, "_download_with_ytdlp_limited", controlled_download):
+            caller = asyncio.create_task(service._download_with_ytdlp(video_id))
+            await asyncio.sleep(0)
+            underlying = service._inflight_downloads[video_id]
+
+            caller.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
+            self.assertIn(video_id, service._inflight_downloads)
+            release_download.set()
+            await underlying
+            await asyncio.sleep(0)
+
+        self.assertFalse(os.path.exists(source_path))
+        self.assertNotIn(video_id, service._inflight_downloads)
+        self.assertNotIn(video_id, service._inflight_waiters)
+
+
+if __name__ == "__main__":
+    unittest.main()

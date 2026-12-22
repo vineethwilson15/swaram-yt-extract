@@ -109,13 +109,13 @@ BGUTIL_READY = False
 
 def _bgutil_is_reachable() -> bool:
     try:
-        req = urllib.request.Request(BGUTIL_SERVER_URL, method="GET")
-        urllib.request.urlopen(req, timeout=1)
+        req = urllib.request.Request(f"{BGUTIL_SERVER_URL}/ping", method="GET")
+        with urllib.request.urlopen(req, timeout=1) as response:
+            return response.status == 200
     except urllib.error.HTTPError:
-        return True
+        return False
     except Exception:
         return False
-    return True
 
 
 async def _wait_for_bgutil(timeout: float = 15.0) -> bool:
@@ -165,15 +165,17 @@ async def root():
 @app.head("/health")
 async def health():
     global BGUTIL_READY
-    BGUTIL_READY = _bgutil_is_reachable()
+    BGUTIL_READY = await asyncio.to_thread(_bgutil_is_reachable)
+    cookies_available = bool(YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE))
+    service_ready = BGUTIL_READY or cookies_available
     payload = {
-        "status": "ok",
+        "status": "ok" if BGUTIL_READY else "degraded",
         "version": VERSION,
         "po_token_server": "ok" if BGUTIL_READY else "unreachable",
-        "cookies_loaded": YT_COOKIES_FILE is not None,
+        "cookies_loaded": cookies_available,
     }
-    if not BGUTIL_READY:
-        return JSONResponse(payload | {"status": "degraded"}, status_code=503)
+    if not service_ready:
+        return JSONResponse(payload, status_code=503)
     return payload
 
 
@@ -196,7 +198,8 @@ async def extract_audio(video_id: str):
     # Validate video ID (SSRF protection — only IDs, never URLs)
     if not video_id or not YT_VIDEO_ID_RE.match(video_id):
         raise HTTPException(400, "Invalid video_id — must be 11 alphanumeric chars")
-    if not YT_COOKIES_FILE and not await _wait_for_bgutil():
+    cookies_available = bool(YT_COOKIES_FILE and os.path.isfile(YT_COOKIES_FILE))
+    if not cookies_available and not await _wait_for_bgutil():
         raise HTTPException(503, "PO token server is not ready")
 
     tmp_path = None
@@ -241,6 +244,9 @@ async def _download_with_ytdlp(video_id: str) -> str:
         task = asyncio.create_task(_download_with_ytdlp_limited(video_id))
         _inflight_downloads[video_id] = task
         _inflight_waiters[video_id] = 0
+        task.add_done_callback(
+            lambda completed: _finish_inflight_download(video_id, completed)
+        )
     else:
         logger.info(f"[yt-dlp] Joining in-flight extraction for {video_id}")
 
@@ -251,10 +257,28 @@ async def _download_with_ytdlp(video_id: str) -> str:
     finally:
         _inflight_waiters[video_id] -= 1
         if _inflight_waiters[video_id] == 0:
-            _inflight_downloads.pop(video_id, None)
-            _inflight_waiters.pop(video_id, None)
-            if task.done() and not task.cancelled() and task.exception() is None:
-                _safe_unlink(task.result())
+            _finish_inflight_download(video_id, task)
+
+
+def _finish_inflight_download(video_id: str, task: asyncio.Task[str]):
+    """Release completed downloads once no request still needs their source file."""
+    if (
+        _inflight_downloads.get(video_id) is not task
+        or _inflight_waiters.get(video_id, 0) != 0
+        or not task.done()
+    ):
+        return
+
+    _inflight_downloads.pop(video_id, None)
+    _inflight_waiters.pop(video_id, None)
+    if task.cancelled():
+        return
+    try:
+        source_path = task.result()
+    except Exception:
+        logger.exception(f"[yt-dlp] Abandoned extraction failed for {video_id}")
+    else:
+        _safe_unlink(source_path)
 
 
 async def _download_with_ytdlp_limited(video_id: str) -> str:
@@ -276,6 +300,7 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
     output_handle.close()
     _safe_unlink(output_base)
     output_template = f"{output_base}.%(ext)s"
+    proc = None
 
     try:
         logger.info(f"[yt-dlp] Extracting audio for {video_id}...")
@@ -285,7 +310,6 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
         video_url = f"https://www.youtube.com/watch?v={video_id}"
         attempts = _build_ytdlp_attempts(video_url, base_cmd, output_template)
 
-        proc = None
         full_err = ""
         for attempt_index, (cmd, auth_mode) in enumerate(attempts):
             attempt_started = time.perf_counter()
@@ -329,19 +353,7 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
                 next_auth_mode = attempts[attempt_index + 1][1]
                 logger.info(f"[yt-dlp] Retrying with {next_auth_mode}")
         else:
-            if "HTTP Error 403" in full_err or "403: Forbidden" in full_err:
-                raise HTTPException(
-                    503,
-                    "YouTube rejected this request (HTTP 403). Refresh YT_COOKIES_B64 if the cookies are expired; otherwise this hosting IP may be blocked. Retrying from the same host may continue to fail.",
-                )
-            if "Sign in to confirm" in full_err or "confirm you're not a bot" in full_err.lower():
-                raise HTTPException(503, "YouTube requires login — try again later")
-            if "Video unavailable" in full_err:
-                raise HTTPException(404, "Video not found or unavailable")
-            if "Private video" in full_err:
-                raise HTTPException(403, "This video is private")
-
-            raise ValueError(f"yt-dlp exit {proc.returncode}: {err_msg[:500]}")
+            _raise_for_ytdlp_failure(full_err, proc.returncode, err_msg)
 
         elapsed = time.perf_counter() - t0
 
@@ -362,21 +374,62 @@ async def _download_with_ytdlp_process(video_id: str) -> str:
 
     except asyncio.TimeoutError:
         logger.warning(f"[yt-dlp] Timed out after {DOWNLOAD_TIMEOUT}s")
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        await _terminate_ytdlp_process(proc)
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise HTTPException(504, "Download timed out — video may be too long")
+    except asyncio.CancelledError:
+        await _terminate_ytdlp_process(proc)
+        for output_file in glob.glob(f"{output_base}.*"):
+            _safe_unlink(output_file)
+        raise
     except (HTTPException, ValueError):
+        await _terminate_ytdlp_process(proc)
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise
     except Exception as e:
+        await _terminate_ytdlp_process(proc)
         for output_file in glob.glob(f"{output_base}.*"):
             _safe_unlink(output_file)
         raise ValueError(f"Unexpected error: {e}")
+
+
+async def _terminate_ytdlp_process(proc):
+    if proc is None:
+        return
+    if proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    await proc.communicate()
+
+
+def _raise_for_ytdlp_failure(full_err: str, returncode: int, err_msg: str):
+    if "HTTP Error 429" in full_err or "Too Many Requests" in full_err:
+        raise HTTPException(
+            503,
+            "YouTube is temporarily rate-limiting this service; retry later",
+        )
+    if "HTTP Error 403" in full_err or "403: Forbidden" in full_err:
+        raise HTTPException(
+            503,
+            "YouTube rejected this request (HTTP 403). Refresh YT_COOKIES_B64 if the cookies are expired; otherwise this hosting IP may be blocked. Retrying from the same host may continue to fail.",
+        )
+    if "Sign in to confirm" in full_err or "confirm you're not a bot" in full_err.lower():
+        raise HTTPException(503, "YouTube requires login — try again later")
+    normalized_error = full_err.casefold().replace("’", "'")
+    if (
+        "video unavailable" in normalized_error
+        or "isn't available" in normalized_error
+        or "is not available" in normalized_error
+    ):
+        raise HTTPException(404, "Video not found or unavailable")
+    if "private video" in normalized_error:
+        raise HTTPException(403, "This video is private")
+    raise ValueError(f"yt-dlp exit {returncode}: {err_msg[:500]}")
 
 
 def _base_ytdlp_command() -> list[str]:

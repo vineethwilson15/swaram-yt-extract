@@ -1,12 +1,12 @@
 # ===== Stage 1: Build bgutil PO Token HTTP server =====
-FROM node:22-bookworm-slim AS bgutil-build
+FROM node:26-trixie-slim AS bgutil-build
 
 # Clone bgutil-ytdlp-pot-provider at pinned version, install deps, compile TS
 RUN apt-get update && \
     apt-get install -y --no-install-recommends git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-RUN git clone --single-branch --branch 2.0.1 --depth 1 \
+RUN git clone --single-branch --branch 2.0.2 --depth 1 \
       https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil && \
     cd /tmp/bgutil/server && \
     npm ci --omit=dev --no-audit --no-fund && \
@@ -18,13 +18,13 @@ RUN git clone --single-branch --branch 2.0.1 --depth 1 \
 
 
 # ===== Stage 2: Final image =====
-FROM python:3.11-slim
+FROM python:3.15-slim-trixie
 
-# Install ffmpeg + Node.js 22 (EJS solver) + supervisor (dual-process mgmt)
+# Install ffmpeg + Node.js 26 (EJS solver) + supervisor (dual-process mgmt)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       ffmpeg curl ca-certificates gnupg supervisor && \
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    curl -fsSL https://deb.nodesource.com/setup_26.x | bash - && \
     apt-get install -y --no-install-recommends nodejs && \
     rm -rf /var/lib/apt/lists/*
 
