@@ -33,18 +33,47 @@ class HealthCheckTests(unittest.TestCase):
 
 
 class ExtractionFailureTests(unittest.TestCase):
-    def test_unavailable_youtube_content_maps_to_not_found(self):
+    def test_ambiguous_unavailable_content_is_not_reported_as_missing(self):
         for error in (
             "ERROR: This content isn’t available.",
             "ERROR: This content isn't available.",
+            "ERROR: Video unavailable. This content isn’t available.",
         ):
             with self.subTest(error=error), self.assertRaises(service.HTTPException) as caught:
                 service._raise_for_ytdlp_failure(error, 1, error)
 
-            self.assertEqual(caught.exception.status_code, 404)
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertIn("from this server", caught.exception.detail)
+
+    def test_explicitly_removed_and_private_videos_keep_specific_statuses(self):
+        for error, status in (
+            ("ERROR: Video unavailable. This video has been removed", 404),
+            ("ERROR: Video unavailable. Private video", 403),
+        ):
+            with self.subTest(error=error), self.assertRaises(service.HTTPException) as caught:
+                service._raise_for_ytdlp_failure(error, 1, error)
+
+            self.assertEqual(caught.exception.status_code, status)
 
 
 class YtdlpProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_response_from_all_attempts_is_upstream_failure(self):
+        proc = Mock(returncode=1)
+        proc.communicate = AsyncMock(return_value=(
+            b"", "ERROR: This content isn’t available.".encode()
+        ))
+        attempts = [(["yt-dlp"], "attempt one"), (["yt-dlp"], "attempt two")]
+        with patch.object(
+            service, "_build_ytdlp_attempts", return_value=attempts
+        ), patch.object(
+            asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)
+        ):
+            with self.assertRaises(service.HTTPException) as caught:
+                await service._download_with_ytdlp_process("hBXaCoUnAbE")
+
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(proc.communicate.await_count, 2)
+
     async def test_terminate_kills_and_reaps_running_process(self):
         proc = Mock(returncode=None)
         proc.communicate = AsyncMock(return_value=(b"", b""))

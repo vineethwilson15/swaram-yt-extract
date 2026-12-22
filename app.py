@@ -434,14 +434,23 @@ def _raise_for_ytdlp_failure(full_err: str, returncode: int, err_msg: str):
     if "Sign in to confirm" in full_err or "confirm you're not a bot" in full_err.lower():
         raise HTTPException(503, "YouTube requires login — try again later")
     normalized_error = full_err.casefold().replace("’", "'")
+    if "private video" in normalized_error:
+        raise HTTPException(403, "This video is private")
+    if (
+        "video has been removed" in normalized_error
+        or "this video does not exist" in normalized_error
+    ):
+        raise HTTPException(404, "Video not found or removed")
     if (
         "video unavailable" in normalized_error
         or "isn't available" in normalized_error
         or "is not available" in normalized_error
     ):
-        raise HTTPException(404, "Video not found or unavailable")
-    if "private video" in normalized_error:
-        raise HTTPException(403, "This video is private")
+        raise HTTPException(
+            502,
+            "YouTube reported this video unavailable from this server; "
+            "it may be restricted or inaccessible from the server's location",
+        )
     raise ValueError(f"yt-dlp exit {returncode}: {err_msg[:500]}")
 
 
